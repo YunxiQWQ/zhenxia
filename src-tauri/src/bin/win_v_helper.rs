@@ -58,21 +58,13 @@ mod windows_helper {
     enum Decision {
         Pass,
         Suppress,
-        Activate {
-            win_key: u16,
-            release_physical_win: bool,
-        },
-        RestoreWinAndPass {
-            win_key: u16,
-        },
+        Activate,
     }
 
     #[derive(Debug, Default)]
     struct RemapState {
-        physical_win: Option<u16>,
-        active_chord: bool,
-        physical_v_down: bool,
-        logical_win_released: bool,
+        v_down: bool,
+        captured_v: bool,
     }
 
     impl RemapState {
@@ -82,73 +74,30 @@ mod windows_helper {
             is_down: bool,
             is_up: bool,
             exact_match: bool,
-            _timestamp: u32,
         ) -> Decision {
-            // Ctrl is never remapped. The configured-hotkey remote trigger is
-            // matched in `hook_proc` (it needs the live modifier state), so the
-            // state machine only owns the Win+V chord.
-            if key == VK_LCONTROL.0 || key == VK_RCONTROL.0 {
+            // Let Windows track both Win keys. Only the V stroke belongs to
+            // this hook, including its repeat and release after Win goes up.
+            if key != VK_V.0 {
                 return Decision::Pass;
             }
-
-            if key == VK_LWIN.0 || key == VK_RWIN.0 {
-                if is_down {
-                    self.physical_win = Some(key);
-                    return Decision::Pass;
-                }
-
-                if is_up {
-                    self.physical_win = None;
-                    self.physical_v_down = false;
-                    self.active_chord = false;
-                    if self.logical_win_released {
-                        self.logical_win_released = false;
-                        return Decision::Suppress;
-                    }
-                }
-                return Decision::Pass;
+            if is_up {
+                self.v_down = false;
+                return if std::mem::take(&mut self.captured_v) {
+                    Decision::Suppress
+                } else {
+                    Decision::Pass
+                };
             }
-
-            if key == VK_V.0 {
-                if is_down {
-                    if let Some(win_key) = self.physical_win {
-                        if exact_match {
-                            if self.physical_v_down {
-                                return Decision::Suppress;
-                            }
-
-                            self.physical_v_down = true;
-                            self.active_chord = true;
-                            let release_physical_win = !self.logical_win_released;
-                            self.logical_win_released = true;
-                            return Decision::Activate {
-                                win_key,
-                                release_physical_win,
-                            };
-                        }
-                    }
-                } else if is_up && self.active_chord {
-                    self.physical_v_down = false;
+            if is_down {
+                if self.captured_v {
                     return Decision::Suppress;
                 }
-                return Decision::Pass;
+                if !std::mem::replace(&mut self.v_down, true) && exact_match {
+                    self.captured_v = true;
+                    return Decision::Activate;
+                }
             }
-
-            if is_down && self.logical_win_released {
-                let win_key = self.physical_win.unwrap_or(VK_LWIN.0);
-                self.active_chord = false;
-                self.physical_v_down = false;
-                self.logical_win_released = false;
-                return Decision::RestoreWinAndPass { win_key };
-            }
-
             Decision::Pass
-        }
-
-        fn activation_failed(&mut self, release_was_attempted: bool) {
-            self.active_chord = false;
-            self.physical_v_down = false;
-            self.logical_win_released = release_was_attempted;
         }
     }
 
@@ -333,35 +282,21 @@ mod windows_helper {
         }
     }
 
-    fn target_shortcut_inputs() -> Vec<INPUT> {
-        vec![
-            key_input(VK_LWIN.0, false),
+    fn target_shortcut_inputs(win_already_down: bool) -> Vec<INPUT> {
+        let mut inputs = Vec::with_capacity(6);
+        if !win_already_down {
+            inputs.push(key_input(VK_LWIN.0, false));
+        }
+        inputs.extend([
             key_input(VK_LMENU.0, false),
             key_input(VK_V.0, false),
             key_input(VK_V.0, true),
             key_input(VK_LMENU.0, true),
-            key_input(VK_LWIN.0, true),
-        ]
-    }
-
-    fn release_win_inputs(win_key: u16) -> [INPUT; 3] {
-        [
-            key_input(DUMMY_KEY, false),
-            key_input(DUMMY_KEY, true),
-            key_input(win_key, true),
-        ]
-    }
-
-    fn recovery_keyups() {
-        let inputs = [
-            key_input(VK_V.0, true),
-            key_input(VK_LMENU.0, true),
-            key_input(VK_LWIN.0, true),
-            key_input(VK_RWIN.0, true),
-        ];
-        unsafe {
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        ]);
+        if !win_already_down {
+            inputs.push(key_input(VK_LWIN.0, true));
         }
+        inputs
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -377,15 +312,28 @@ mod windows_helper {
         } else if sent == 0 {
             Err(InjectionError::Blocked)
         } else {
-            recovery_keyups();
+            // Only release keys this injection pressed. The physical Win
+            // keys may belong to the user and must get their own release.
+            let recovery: Vec<_> = inputs
+                .iter()
+                .take(sent)
+                .rev()
+                .filter_map(|input| {
+                    let key = unsafe { input.Anonymous.ki };
+                    (!key.dwFlags.contains(KEYEVENTF_KEYUP)).then(|| key_input(key.wVk.0, true))
+                })
+                .collect();
+            unsafe {
+                let _ = SendInput(&recovery, std::mem::size_of::<INPUT>() as i32);
+            }
             Err(InjectionError::Partial)
         }
     }
 
-    fn notify_cubby() -> Result<(), String> {
+    fn notify_cubby(win_already_down: bool) -> Result<(), String> {
         let activation_port = ACTIVATION_PORT.load(Ordering::SeqCst);
         if activation_port == 0 {
-            return inject_all(&target_shortcut_inputs())
+            return inject_all(&target_shortcut_inputs(win_already_down))
                 .map_err(|error| format!("shortcut fallback injection failed: {error:?}"));
         }
 
@@ -407,16 +355,20 @@ mod windows_helper {
         Ok(())
     }
 
-    fn activate_cubby(win_key: Option<u16>, release_physical_win: bool) -> Result<(), String> {
-        if release_physical_win {
-            let win_key = win_key.unwrap_or(VK_LWIN.0);
-            inject_all(&release_win_inputs(win_key))
-                .map_err(|error| format!("Windows key release failed: {error:?}"))?;
+    fn activate_cubby(win_already_down: bool) -> Result<(), String> {
+        if win_already_down && ACTIVATION_PORT.load(Ordering::SeqCst) != 0 {
+            // Suppressing V would otherwise make the shell see a lone Win tap
+            // and open Start on release. The dummy key leaves Win untouched.
+            inject_all(&[key_input(DUMMY_KEY, false), key_input(DUMMY_KEY, true)])
+                .map_err(|error| format!("Could not mask the Windows menu key: {error:?}"))?;
         }
-        notify_cubby()
+        notify_cubby(win_already_down)
     }
 
     fn keyboard_is_exact_win_v() -> bool {
+        if !key_is_down(VK_LWIN.0) && !key_is_down(VK_RWIN.0) {
+            return false;
+        }
         for key in 8..=255i32 {
             if key == VK_LWIN.0 as i32 || key == VK_RWIN.0 as i32 || key == VK_V.0 as i32 {
                 continue;
@@ -502,92 +454,61 @@ mod windows_helper {
         let is_up = message == WM_KEYUP || message == WM_SYSKEYUP;
         let key = event.vkCode as u16;
 
-        // Configured-hotkey remote trigger: catch the user's own hotkey here,
-        // below the remote client's key forwarding, but only when a supported
-        // remote client is focused (locally the global shortcut already handles
-        // it, so this avoids a double toggle). Suppress the chord so it never
-        // leaks into the remote session.
-        if let Some(Some(chord)) = CONFIGURED_CHORD.get() {
-            // Consume the main key's release after an activation so it neither
-            // re-triggers nor leaks into the remote session.
-            if is_up && key == chord.key_vk && CONFIGURED_KEY_DOWN.swap(false, Ordering::SeqCst) {
-                return LRESULT(1);
+        let configured = CONFIGURED_CHORD
+            .get()
+            .and_then(Option::as_ref)
+            .filter(|chord| chord.key_vk == key);
+        if configured.is_some() && CONFIGURED_KEY_DOWN.load(Ordering::SeqCst) {
+            if is_up {
+                CONFIGURED_KEY_DOWN.store(false, Ordering::SeqCst);
             }
+            return LRESULT(1);
+        }
+
+        let state = STATE.get_or_init(|| Mutex::new(RemapState::default()));
+        let decision = if key == VK_V.0 {
+            let mut state = state.lock().expect("Win+V state mutex poisoned");
+            let exact = is_down && !state.v_down && keyboard_is_exact_win_v();
+            state.handle(key, is_down, is_up, exact)
+        } else {
+            Decision::Pass
+        };
+
+        match decision {
+            Decision::Suppress => return LRESULT(1),
+            Decision::Activate => match activate_cubby(true) {
+                Ok(()) => {
+                    emit("win_v", Some("activated Cubby directly"));
+                    return LRESULT(1);
+                }
+                Err(error) => {
+                    state.lock().expect("Win+V state mutex poisoned").captured_v = false;
+                    emit("activation_failed", Some(&error));
+                    return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+                }
+            },
+            Decision::Pass => {}
+        }
+
+        // Locally the global shortcut already handles the configured chord.
+        // In a remote client, suppress its main key until release, regardless
+        // of which modifiers are still held or where focus moved.
+        if let Some(chord) = configured {
             if is_down
-                && key == chord.key_vk
                 && modifiers_match(chord)
                 && (ACCEPT_TEST_INPUT.load(Ordering::SeqCst) || foreground_is_supported_remote())
             {
-                // Key auto-repeat fires repeated keydowns while the key is held;
-                // activate only on the first and suppress the rest so the toggle
-                // does not immediately hide Cubby again.
-                if CONFIGURED_KEY_DOWN.swap(true, Ordering::SeqCst) {
-                    return LRESULT(1);
-                }
-                match activate_cubby(None, false) {
+                match activate_cubby(chord.win) {
                     Ok(()) => {
+                        CONFIGURED_KEY_DOWN.store(true, Ordering::SeqCst);
                         emit("configured_hotkey", Some("activated Cubby directly"));
                         return LRESULT(1);
                     }
-                    Err(error) => {
-                        emit("activation_failed", Some(&error));
-                        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-                    }
+                    Err(error) => emit("activation_failed", Some(&error)),
                 }
             }
         }
-
-        let exact_match = if key == VK_V.0 && is_down {
-            keyboard_is_exact_win_v()
-        } else {
-            true
-        };
-
-        let decision = STATE
-            .get_or_init(|| Mutex::new(RemapState::default()))
-            .lock()
-            .expect("Win+V state mutex poisoned")
-            .handle(key, is_down, is_up, exact_match, event.time);
-
-        match decision {
-            Decision::Pass => unsafe { CallNextHookEx(None, code, wparam, lparam) },
-            Decision::Suppress => LRESULT(1),
-            Decision::RestoreWinAndPass { win_key } => {
-                let restored = inject_all(&[key_input(win_key, false)]).is_ok();
-                if restored && ACCEPT_TEST_INPUT.load(Ordering::SeqCst) {
-                    emit("win_restored", Some("physical Win state restored"));
-                } else if !restored {
-                    emit(
-                        "restore_failed",
-                        Some("physical Win state could not be restored"),
-                    );
-                }
-                unsafe { CallNextHookEx(None, code, wparam, lparam) }
-            }
-            Decision::Activate {
-                win_key,
-                release_physical_win,
-            } => match activate_cubby(Some(win_key), release_physical_win) {
-                Ok(()) => {
-                    emit("win_v", Some("activated Cubby directly"));
-                    LRESULT(1)
-                }
-                Err(error) => {
-                    if let Some(state) = STATE.get() {
-                        state
-                            .lock()
-                            .expect("Win+V state mutex poisoned")
-                            .activation_failed(release_physical_win);
-                    }
-                    emit("activation_failed", Some(&error));
-                    if release_physical_win {
-                        LRESULT(1)
-                    } else {
-                        unsafe { CallNextHookEx(None, code, wparam, lparam) }
-                    }
-                }
-            },
-        }
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
     fn parse_timeout_seconds() -> u64 {
@@ -727,78 +648,72 @@ mod windows_helper {
     #[cfg(test)]
     mod tests {
         use super::{
-            activation_token_for_port, is_supported_remote_process, parse_hotkey, Decision,
-            RemapState, TriggerChord,
+            activation_token_for_port, is_supported_remote_process, parse_hotkey,
+            target_shortcut_inputs, Decision, RemapState, TriggerChord,
         };
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_E, VK_LWIN, VK_V};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_E, VK_LWIN, VK_RWIN, VK_V};
 
         #[test]
-        fn exact_win_v_chord_is_fully_suppressed() {
-            let mut state = RemapState::default();
-            assert_eq!(
-                state.handle(VK_LWIN.0, true, false, true, 10),
-                Decision::Pass
-            );
-            assert_eq!(
-                state.handle(VK_V.0, true, false, true, 20),
-                Decision::Activate {
-                    win_key: VK_LWIN.0,
-                    release_physical_win: true
+        fn win_press_and_release_pass_on_both_sides_and_in_either_order() {
+            for win in [VK_LWIN, VK_RWIN] {
+                for win_released_first in [true, false] {
+                    let mut state = RemapState::default();
+                    assert_eq!(state.handle(win.0, true, false, false), Decision::Pass);
+                    assert_eq!(state.handle(VK_V.0, true, false, true), Decision::Activate);
+                    if win_released_first {
+                        assert_eq!(state.handle(win.0, false, true, true), Decision::Pass);
+                        assert_eq!(state.handle(VK_V.0, true, false, false), Decision::Suppress);
+                    }
+                    assert_eq!(state.handle(VK_V.0, false, true, false), Decision::Suppress);
+                    if !win_released_first {
+                        assert_eq!(state.handle(win.0, false, true, true), Decision::Pass);
+                    }
+                    assert_eq!(state.handle(VK_V.0, true, false, false), Decision::Pass);
                 }
-            );
-            assert_eq!(
-                state.handle(VK_V.0, false, true, true, 30),
-                Decision::Suppress
-            );
-            assert_eq!(
-                state.handle(VK_LWIN.0, false, true, true, 40),
-                Decision::Suppress
-            );
+            }
         }
 
         #[test]
         fn ordinary_v_is_never_suppressed() {
             let mut state = RemapState::default();
-            assert_eq!(state.handle(VK_V.0, true, false, true, 10), Decision::Pass);
-            assert_eq!(state.handle(VK_V.0, false, true, true, 20), Decision::Pass);
+            assert_eq!(state.handle(VK_V.0, true, false, false), Decision::Pass);
+            // Win pressed partway through an ordinary V hold is not a new tap.
+            assert_eq!(state.handle(VK_V.0, true, false, true), Decision::Pass);
+            assert_eq!(state.handle(VK_V.0, false, true, false), Decision::Pass);
         }
 
         #[test]
-        fn repeated_v_while_holding_win_retriggers() {
+        fn a_second_v_tap_retriggers_but_auto_repeat_does_not() {
             let mut state = RemapState::default();
-            state.handle(VK_LWIN.0, true, false, true, 10);
-            state.handle(VK_V.0, true, false, true, 20);
-            state.handle(VK_V.0, false, true, true, 30);
-            assert_eq!(
-                state.handle(VK_V.0, true, false, true, 40),
-                Decision::Activate {
-                    win_key: VK_LWIN.0,
-                    release_physical_win: false
-                }
-            );
+            assert_eq!(state.handle(VK_V.0, true, false, true), Decision::Activate);
+            assert_eq!(state.handle(VK_V.0, true, false, true), Decision::Suppress);
+            assert_eq!(state.handle(VK_V.0, false, true, false), Decision::Suppress);
+            assert_eq!(state.handle(VK_V.0, true, false, true), Decision::Activate);
         }
 
         #[test]
-        fn unrelated_win_shortcut_restores_win_state() {
+        fn other_shortcuts_pass_without_consuming_the_v_release() {
             let mut state = RemapState::default();
-            state.handle(VK_LWIN.0, true, false, true, 10);
-            state.handle(VK_V.0, true, false, true, 20);
-            state.handle(VK_V.0, false, true, true, 30);
-            assert_eq!(
-                state.handle(VK_E.0, true, false, true, 40),
-                Decision::RestoreWinAndPass { win_key: VK_LWIN.0 }
-            );
-            assert_eq!(
-                state.handle(VK_LWIN.0, false, true, true, 50),
-                Decision::Pass
-            );
+            assert_eq!(state.handle(VK_V.0, true, false, true), Decision::Activate);
+            assert_eq!(state.handle(VK_E.0, true, false, false), Decision::Pass);
+            assert_eq!(state.handle(VK_V.0, false, true, false), Decision::Suppress);
         }
 
         #[test]
         fn non_exact_win_v_is_left_to_windows() {
             let mut state = RemapState::default();
-            state.handle(VK_LWIN.0, true, false, true, 10);
-            assert_eq!(state.handle(VK_V.0, true, false, false, 20), Decision::Pass);
+            assert_eq!(state.handle(VK_V.0, true, false, false), Decision::Pass);
+            assert_eq!(state.handle(VK_V.0, false, true, false), Decision::Pass);
+        }
+
+        #[test]
+        fn standalone_bridge_leaves_a_held_win_key_to_windows() {
+            let inputs = target_shortcut_inputs(true);
+            assert_eq!(inputs.len(), 4);
+            assert!(inputs.iter().all(|input| {
+                let key = unsafe { input.Anonymous.ki.wVk };
+                key != VK_LWIN && key != VK_RWIN
+            }));
         }
 
         #[test]
@@ -872,15 +787,15 @@ mod windows_helper {
             use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_RCONTROL};
             let mut state = RemapState::default();
             assert_eq!(
-                state.handle(VK_LCONTROL.0, true, false, true, 10),
+                state.handle(VK_LCONTROL.0, true, false, true),
                 Decision::Pass
             );
             assert_eq!(
-                state.handle(VK_LCONTROL.0, false, true, true, 20),
+                state.handle(VK_LCONTROL.0, false, true, true),
                 Decision::Pass
             );
             assert_eq!(
-                state.handle(VK_RCONTROL.0, false, true, true, 30),
+                state.handle(VK_RCONTROL.0, false, true, true),
                 Decision::Pass
             );
         }

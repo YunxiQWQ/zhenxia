@@ -115,8 +115,19 @@ pub fn previous_target_has_focus() -> bool {
 #[cfg(target_os = "windows")]
 pub fn send_settled_paste_input(strategy: PasteStrategy) -> Option<u32> {
     crate::paste_after_settle::send_paste_after_settle(
-        || std::thread::sleep(paste_settle_delay(strategy)),
-        previous_target_has_focus,
+        || {
+            std::thread::sleep(paste_settle_delay(strategy));
+            // A quick Enter after Win+V can arrive before the real Win key-up.
+            // Give the user time to release it without injecting Win events.
+            let deadline = std::time::Instant::now() + Duration::from_millis(350);
+            while win_key_is_down()
+                && previous_target_has_focus()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        },
+        || previous_target_has_focus() && !win_key_is_down(),
         || send_paste_input(strategy),
     )
 }
@@ -136,7 +147,7 @@ pub fn complete_auto_paste_after_hide() {
     }
     if send_settled_paste_input(strategy).is_none() {
         log::warn!(
-            "PASTE: target lost focus during settle delay; clipboard is ready for a manual Ctrl+V"
+            "PASTE: target lost focus or Win is still held; clipboard is ready for a manual Ctrl+V"
         );
     }
 }
@@ -200,20 +211,25 @@ pub fn restore_previous_foreground_window() -> bool {
     restored
 }
 
-/// Modifiers the user may still be holding from the launch hotkey (e.g.
-/// Win+Alt+V plus a quick Enter) or from Shift+Enter. Left down, they would
-/// combine with the synthesized Ctrl+V into Ctrl+Alt+V / Ctrl+Shift+V and
-/// trigger the wrong command in the target app (Paste Special in Word).
 #[cfg(target_os = "windows")]
-fn physically_held_modifiers() -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY> {
+fn win_key_is_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
+
+    [VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+}
+
+/// Alt, Ctrl and Shift can turn a synthesized Ctrl+V into a different
+/// shortcut. The Windows keys are handled by waiting for their real release.
+#[cfg(target_os = "windows")]
+fn held_paste_modifiers() -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
-        VK_RSHIFT, VK_RWIN,
+        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT,
     };
 
     [
-        VK_LWIN,
-        VK_RWIN,
         VK_LCONTROL,
         VK_RCONTROL,
         VK_LMENU,
@@ -229,9 +245,8 @@ fn physically_held_modifiers() -> Vec<windows::Win32::UI::Input::KeyboardAndMous
 /// The full key sequence for one synthesized paste: release held modifiers,
 /// tap Ctrl+V, restore the modifiers. `true` means key-up.
 ///
-/// Restored Win/Alt would read as a lone tap when the user physically releases
-/// them later (Start menu opens / menu bar focuses), so a masking no-op key is
-/// tapped inside the restored hold — the same trick AutoHotkey uses.
+/// Restored Alt would focus the menu bar on release, so tap a masking key
+/// while the restored Alt press is active.
 #[cfg(target_os = "windows")]
 fn paste_input_plan(
     held_modifiers: &[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY],
@@ -240,7 +255,7 @@ fn paste_input_plan(
     bool,
 )> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_CONTROL, VK_LMENU, VK_LWIN, VK_NONAME, VK_RMENU, VK_RWIN, VK_V,
+        VK_CONTROL, VK_LMENU, VK_NONAME, VK_RMENU, VK_V,
     };
 
     let mut plan = Vec::new();
@@ -258,7 +273,7 @@ fn paste_input_plan(
     }
     if held_modifiers
         .iter()
-        .any(|key| [VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU].contains(key))
+        .any(|key| [VK_LMENU, VK_RMENU].contains(key))
     {
         plan.push((VK_NONAME, false));
         plan.push((VK_NONAME, true));
@@ -271,7 +286,10 @@ pub fn send_paste_input(_strategy: PasteStrategy) -> u32 {
     use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, KEYEVENTF_KEYUP};
 
     let label = "Ctrl+V";
-    let held_modifiers = physically_held_modifiers();
+    let held_modifiers = held_paste_modifiers();
+    if win_key_is_down() {
+        return 0;
+    }
     log::info!(
         "send_paste_input: sending {label} (releasing {} held modifier(s) around it)",
         held_modifiers.len()
@@ -375,7 +393,7 @@ mod tests {
     mod paste_input_plan {
         use super::super::paste_input_plan;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NONAME, VK_V,
+            VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_NONAME, VK_V,
         };
 
         #[test]
@@ -393,11 +411,10 @@ mod tests {
 
         #[test]
         fn held_modifiers_are_released_first_and_restored_after() {
-            let plan = paste_input_plan(&[VK_LWIN, VK_LMENU]);
-            assert_eq!(&plan[..2], &[(VK_LWIN, true), (VK_LMENU, true)]);
+            let plan = paste_input_plan(&[VK_LMENU, VK_LSHIFT]);
+            assert_eq!(&plan[..2], &[(VK_LMENU, true), (VK_LSHIFT, true)]);
             assert_eq!(plan[2..4], [(VK_CONTROL, false), (VK_V, false)]);
-            assert_eq!(plan[6..8], [(VK_LWIN, false), (VK_LMENU, false)]);
-            // Win/Alt restore needs the Start-menu / menu-bar mask tap.
+            assert_eq!(plan[6..8], [(VK_LMENU, false), (VK_LSHIFT, false)]);
             assert_eq!(&plan[8..], &[(VK_NONAME, false), (VK_NONAME, true)]);
         }
 
