@@ -129,6 +129,50 @@ impl CaptureSource {
     }
 }
 
+fn render_capture_output(
+    source: &CaptureSource,
+    width: u32,
+    height: u32,
+    crop: Option<CropRegion>,
+    elements: &[AnnotationElementDto],
+) -> Result<Vec<u8>, String> {
+    if let (CaptureSource::Rgba(pixels), Some(selection), true) =
+        (source, crop.as_ref(), elements.is_empty())
+    {
+        // Plain selections can copy just the requested rows. Avoid holding a
+        // full encoded PNG and decoding it to another desktop-sized bitmap.
+        let [x, y, w, h] = crop_bounds(selection, width, height)?;
+        let stride = (width as usize)
+            .checked_mul(4)
+            .ok_or("Screenshot dimensions overflow")?;
+        if stride.checked_mul(height as usize) != Some(pixels.len()) {
+            return Err("Invalid screenshot pixel length".into());
+        }
+        let start = x as usize * 4;
+        let end = (x + w) as usize * 4;
+        let mut selected = Vec::with_capacity((end - start) * h as usize);
+        for row in pixels.chunks_exact(stride).skip(y as usize).take(h as usize) {
+            selected.extend_from_slice(&row[start..end]);
+        }
+        let image = image::RgbaImage::from_raw(w, h, selected).ok_or("Invalid screenshot selection")?;
+        // Keep the same PNG bytes as the previous crop path so existing
+        // clipboard history deduplication still recognizes identical crops.
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
+            .map_err(|error| error.to_string())?;
+        return Ok(png);
+    }
+
+    let png = source.png(width, height)?;
+    let png = if elements.is_empty() {
+        png
+    } else {
+        render_annotation_png(&png, elements)?
+    };
+    crop_image_png(png, crop)
+}
+
 struct DesktopSession {
     intent: String,
     source: CaptureSource,
@@ -163,19 +207,22 @@ fn pin_payloads() -> &'static Mutex<HashMap<String, PinPayload>> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CropRegion { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 
-fn crop_image_png(png: Vec<u8>, crop: Option<CropRegion>) -> Result<Vec<u8>, String> {
-    let Some(crop) = crop else { return Ok(png); };
+fn crop_bounds(crop: &CropRegion, width: u32, height: u32) -> Result<[u32; 4], String> {
     if ![crop.x, crop.y, crop.width, crop.height].iter().all(|n| n.is_finite())
         || crop.width <= 0.0 || crop.height <= 0.0 { return Err("Invalid screenshot selection".into()); }
-    let image = image::load_from_memory(&png).map_err(|e| e.to_string())?;
     let x = crop.x.max(0.0).floor() as u32;
     let y = crop.y.max(0.0).floor() as u32;
-    if x >= image.width() || y >= image.height() { return Err("Selection is outside the image".into()); }
-    let right = (crop.x + crop.width).ceil().min(image.width() as f32);
-    let bottom = (crop.y + crop.height).ceil().min(image.height() as f32);
+    if x >= width || y >= height { return Err("Selection is outside the image".into()); }
+    let right = (crop.x + crop.width).ceil().min(width as f32);
+    let bottom = (crop.y + crop.height).ceil().min(height as f32);
     if right <= x as f32 || bottom <= y as f32 { return Err("Selection is outside the image".into()); }
-    let width = right as u32 - x;
-    let height = bottom as u32 - y;
+    Ok([x, y, right as u32 - x, bottom as u32 - y])
+}
+
+fn crop_image_png(png: Vec<u8>, crop: Option<CropRegion>) -> Result<Vec<u8>, String> {
+    let Some(crop) = crop else { return Ok(png); };
+    let image = image::load_from_memory(&png).map_err(|e| e.to_string())?;
+    let [x, y, width, height] = crop_bounds(&crop, image.width(), image.height())?;
     let cropped = image.crop_imm(x, y, width, height);
     let mut out = Vec::new();
     cropped.write_to(&mut std::io::Cursor::new(&mut out), image::ImageOutputFormat::Png).map_err(|e| e.to_string())?;
@@ -867,9 +914,7 @@ pub async fn finish_screenshot(
     let result: Result<StoredScreenshot, String> = async {
     let annotation_count = elements.len();
     let png = tauri::async_runtime::spawn_blocking(move || {
-        let source = source.png(width, height)?;
-        let png = if elements.is_empty() { source } else { render_annotation_png(&source, &elements)? };
-        crop_image_png(png, crop)
+        render_capture_output(&source, width, height, crop, &elements)
     }).await.map_err(|e|e.to_string())??;
 
     let metadata = serde_json::json!({
@@ -912,7 +957,9 @@ pub async fn cancel_screenshot(app: AppHandle, session_id: String) -> Result<(),
 pub async fn screenshot_tool_action(app:AppHandle,db:tauri::State<'_,Arc<Database>>,session_id:String,crop:Option<CropRegion>,elements:Vec<AnnotationElementDto>,action:String)->Result<serde_json::Value,String>{
     if !["ocr","translate","save","qr"].contains(&action.as_str()){return Err("Unknown screenshot action".into());}
     let (source,width,height)={let sessions=desktop_sessions().lock().unwrap();let s=sessions.get(&session_id).ok_or("Screenshot session expired")?;(s.source.clone(),s.width,s.height)};
-    let png=tauri::async_runtime::spawn_blocking(move||{let mut png=source.png(width,height)?;if !elements.is_empty(){png=render_annotation_png(&png,&elements)?;}crop_image_png(png,crop)}).await.map_err(|e|e.to_string())??;
+    let png = tauri::async_runtime::spawn_blocking(move || {
+        render_capture_output(&source, width, height, crop, &elements)
+    }).await.map_err(|e| e.to_string())??;
     if action=="qr" {
         let codes=tauri::async_runtime::spawn_blocking(move||crate::qr_scan::detect(&png)).await.map_err(|e|e.to_string())??;
         return Ok(serde_json::json!({"codes":codes}));
@@ -1267,6 +1314,20 @@ mod tests {
         assert_eq!(image::load_from_memory(&out).unwrap().dimensions(), (12,9));
         assert!(crop_image_png(png.clone(), Some(CropRegion { x: f32::NAN, y: 0., width: 2., height: 2. })).is_err());
         assert!(crop_image_png(png, Some(CropRegion { x: 400., y: 0., width: 2., height: 2. })).is_err());
+    }
+
+    #[test]
+    fn raw_selection_matches_the_previous_png_cropping_path() {
+        let pixels: Vec<u8> = (0..48)
+            .flat_map(|n| [n * 5, 222 - n * 4, n * 3, 255 - n])
+            .collect();
+        let raw = CaptureSource::Rgba(pixels.into());
+        let original = raw.png(8, 6).unwrap();
+        let crop = CropRegion { x: -0.5, y: 2.75, width: 5.2, height: 5.0 };
+        let previous = crop_image_png(original, Some(crop.clone())).unwrap();
+        let cropped = render_capture_output(&raw, 8, 6, Some(crop.clone()), &[]).unwrap();
+        assert_eq!(previous, cropped);
+        assert!(render_capture_output(&raw, 8, 7, Some(crop), &[]).is_err());
     }
 
     #[test]
